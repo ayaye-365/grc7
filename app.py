@@ -1,0 +1,556 @@
+import hashlib
+import io
+import json
+import mimetypes
+import os
+import re
+import shutil
+import zipfile
+from datetime import datetime
+from email import policy
+from email.parser import BytesParser
+from pathlib import Path
+from typing import Optional
+
+import pymysql
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from openpyxl import load_workbook
+from pptx import Presentation
+from pypdf import PdfReader
+from docx import Document as DocxDocument
+
+from llm_gateway import LLMBlockedError, call_nvidia
+
+
+ROOT = Path(__file__).resolve().parent
+MOCKUP = ROOT / "mockup"
+STORAGE = ROOT / "storage" / "documents"
+KEY_DIR = ROOT / "storage" / "keys"
+MAX_UPLOAD_SIZE = 50 * 1024 * 1024
+ALLOWED_EXTENSIONS = {
+    ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv",
+    ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".eml", ".msg", ".zip",
+}
+
+STORAGE.mkdir(parents=True, exist_ok=True)
+KEY_DIR.mkdir(parents=True, exist_ok=True)
+
+app = FastAPI(title="GRC7 API", version="0.2")
+app.mount("/mockup", StaticFiles(directory=MOCKUP, html=True), name="mockup")
+
+
+def db_connection():
+    return pymysql.connect(
+        host=os.getenv("MYSQL_HOST", "127.0.0.1"),
+        port=int(os.getenv("MYSQL_PORT", "3306")),
+        user=os.getenv("MYSQL_USER", "root"),
+        password=os.getenv("MYSQL_PASSWORD", ""),
+        database=os.getenv("MYSQL_DATABASE", "grc7"),
+        charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+        autocommit=True,
+    )
+
+
+def encryption():
+    env_key = os.getenv("GRC7_ENCRYPTION_KEY", "")
+    if env_key:
+        try:
+            return Fernet(env_key.encode())
+        except Exception as exc:
+            raise RuntimeError("GRC7_ENCRYPTION_KEY invalide") from exc
+
+    key_file = KEY_DIR / "master.key"
+    if key_file.exists():
+        key = key_file.read_bytes().strip()
+    else:
+        key = Fernet.generate_key()
+        key_file.write_bytes(key)
+        key_file.chmod(0o600)
+    return Fernet(key)
+
+
+def audit(actor: str, action: str, target_type: str, target_id: str, result: str):
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO audit_events
+                   (tenant_id, actor, action, target_type, target_id, result)
+                   VALUES (1, %s, %s, %s, %s, %s)""",
+                (actor, action, target_type, target_id, result),
+            )
+
+
+def ensure_tenant():
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT IGNORE INTO tenants (id, name) VALUES (1, 'Tenant local')"
+            )
+
+
+ensure_tenant()
+
+
+@app.get("/", include_in_schema=False)
+def root():
+    return FileResponse(MOCKUP / "index.html")
+
+
+@app.get("/api/dashboard")
+def dashboard():
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT COUNT(*) AS value FROM documents")
+            documents = int(cursor.fetchone()["value"])
+            cursor.execute(
+                "SELECT COUNT(*) AS value FROM documents WHERE status = 'bloque'"
+            )
+            blocked = int(cursor.fetchone()["value"])
+            cursor.execute(
+                "SELECT COUNT(*) AS value FROM risks WHERE status NOT IN ('closed', 'ferme')"
+            )
+            open_risks = int(cursor.fetchone()["value"])
+            cursor.execute("SELECT COUNT(*) AS value FROM controls")
+            controls = int(cursor.fetchone()["value"])
+            cursor.execute(
+                "SELECT COUNT(*) AS value FROM controls WHERE status = 'implemented'"
+            )
+            implemented = int(cursor.fetchone()["value"])
+            cursor.execute(
+                "SELECT COUNT(*) AS value FROM audit_events"
+            )
+            audit_count = int(cursor.fetchone()["value"])
+
+    completion = round((implemented / controls) * 100) if controls else 0
+    return {
+        "documents": documents,
+        "documents_blocked": blocked,
+        "risks_open": open_risks,
+        "controls_completion_percent": completion,
+        "audit_events": audit_count,
+    }
+
+
+@app.get("/api/documents")
+def list_documents():
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT id, name, classification, status, size_bytes, created_at
+                   FROM documents
+                   ORDER BY created_at DESC
+                   LIMIT 100"""
+            )
+            return {"documents": cursor.fetchall()}
+
+
+@app.get("/api/detections/{document_id}")
+def detections(document_id: int):
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT id, entity_type, category, confidence, method, page,
+                          position_start, position_end, action, masked_preview
+                   FROM detections
+                   WHERE document_id = %s
+                   ORDER BY position_start""",
+                (document_id,),
+            )
+            return {"detections": cursor.fetchall()}
+
+
+def inspect_archive(file_bytes: bytes) -> None:
+    with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
+        infos = archive.infolist()
+        if len(infos) > 10000:
+            raise HTTPException(status_code=422, detail="Archive contenant trop d'entrees")
+        total_uncompressed = sum(info.file_size for info in infos)
+        if total_uncompressed > 500 * 1024 * 1024:
+            raise HTTPException(status_code=422, detail="Archive trop volumineuse apres extraction")
+        if file_bytes and total_uncompressed / max(len(file_bytes), 1) > 100:
+            raise HTTPException(status_code=422, detail="Ratio d'expansion suspect")
+
+
+def extract_text(filename: str, content: bytes) -> str:
+    suffix = Path(filename).suffix.lower()
+
+    if suffix in {".docm", ".xlsm", ".pptm"}:
+        raise HTTPException(status_code=422, detail="Macros interdites")
+    if suffix == ".pdf":
+        reader = PdfReader(io.BytesIO(content))
+        return "\n".join(
+            f"\n[PAGE {index + 1}]\n{page.extract_text() or ''}"
+            for index, page in enumerate(reader.pages)
+        )
+    if suffix == ".docx":
+        doc = DocxDocument(io.BytesIO(content))
+        parts = [p.text for p in doc.paragraphs]
+        for table in doc.tables:
+            for row in table.rows:
+                parts.append(" | ".join(cell.text for cell in row.cells))
+        for section in doc.sections:
+            parts.extend(p.text for p in section.header.paragraphs)
+            parts.extend(p.text for p in section.footer.paragraphs)
+        return "\n".join(parts)
+    if suffix == ".xlsx":
+        workbook = load_workbook(io.BytesIO(content), data_only=False)
+        parts = []
+        for sheet in workbook.worksheets:
+            parts.append(f"[FEUILLE {sheet.title}]")
+            for row in sheet.iter_rows():
+                parts.append(" | ".join("" if c.value is None else str(c.value) for c in row))
+        return "\n".join(parts)
+    if suffix == ".pptx":
+        presentation = Presentation(io.BytesIO(content))
+        parts = []
+        for index, slide in enumerate(presentation.slides, 1):
+            parts.append(f"[DIAPOSITIVE {index}]")
+            for shape in slide.shapes:
+                if hasattr(shape, "text"):
+                    parts.append(shape.text)
+            if slide.has_notes_slide:
+                for shape in slide.notes_slide.shapes:
+                    if hasattr(shape, "text"):
+                        parts.append(shape.text)
+        return "\n".join(parts)
+    if suffix in {".txt", ".csv"}:
+        for encoding in ("utf-8-sig", "cp1256", "iso-8859-1"):
+            try:
+                return content.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        raise HTTPException(status_code=422, detail="Encodage texte non lu")
+    if suffix == ".eml":
+        message = BytesParser(policy=policy.default).parsebytes(content)
+        parts = [message.get("From", ""), message.get("To", ""), message.get("Subject", "")]
+        if message.is_multipart():
+            for part in message.walk():
+                if part.get_content_maintype() == "text":
+                    payload = part.get_payload(decode=True)
+                    if payload:
+                        parts.append(payload.decode(part.get_content_charset() or "utf-8", errors="replace"))
+        else:
+            payload = message.get_payload(decode=True)
+            if payload:
+                parts.append(payload.decode(message.get_content_charset() or "utf-8", errors="replace"))
+        return "\n".join(parts)
+    if suffix == ".zip":
+        inspect_archive(content)
+        parts = []
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                if info.filename.lower().endswith(tuple(ALLOWED_EXTENSIONS)):
+                    parts.append(f"[PIECE JOINTE {info.filename}]")
+                    nested = archive.read(info)
+                    try:
+                        parts.append(extract_text(info.filename, nested))
+                    except HTTPException as exc:
+                        parts.append(f"[NON ANALYSE: {exc.detail}]")
+        return "\n".join(parts)
+    if suffix in {".png", ".jpg", ".jpeg", ".tif", ".tiff"}:
+        raise HTTPException(
+            status_code=422,
+            detail="OCR non configuré: fichier image non analysé",
+        )
+    if suffix == ".msg":
+        raise HTTPException(
+            status_code=422,
+            detail="Format MSG non supporté: fichier non analysé",
+        )
+    raise HTTPException(status_code=422, detail="Format non pris en charge")
+
+
+PATTERNS = [
+    ("EMAIL", "identite_contact", r"(?<![\w])[\w.+-]+@[\w-]+\.[\w.-]+", "regex", 0.99),
+    ("TELEPHONE_MAROC", "identite_contact", r"(?<!\d)(?:\+212[\s.-]*[5-7](?:[\s.-]*\d){8}|0[5-7](?:[\s.-]*\d){8})(?!\d)", "regex", 0.98),
+    ("RIB_MAROC", "finance", r"(?<!\d)\d{24}(?!\d)", "regex", 0.99),
+    ("IBAN", "finance", r"(?<![A-Z0-Z])(?:MA)[0-9]{2}[A-Z0-9]{23,30}(?![A-Z0-9])", "regex", 0.99),
+    ("CARTE_BANCAIRE", "finance", r"(?<!\d)(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|3[47]\d{13})(?!\d)", "regex", 0.99),
+    ("ADRESSE_IP", "technique", r"(?<!\d)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\d)", "regex", 0.98),
+    ("ICE", "entreprise", r"(?<!\d)\d{15}(?!\d)", "regex", 0.97),
+    ("API_KEY", "secret", r"(?i)(?:api[_ -]?key|token|bearer)\s*[:=]\s*[A-Za-z0-9_\-.]{12,}", "regex", 0.99),
+    ("CLE_PRIVEE", "secret", r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "regex", 1.0),
+]
+
+
+def detect_entities(text: str):
+    detections = []
+    for entity_type, category, pattern, method, confidence in PATTERNS:
+        for match in re.finditer(pattern, text, re.IGNORECASE if entity_type == "API_KEY" else 0):
+            detections.append({
+                "entity_type": entity_type,
+                "category": category,
+                "confidence": confidence,
+                "method": method,
+                "start": match.start(),
+                "end": match.end(),
+                "value": match.group(0),
+                "page": None,
+            })
+
+    title_pattern = re.compile(
+        r"\b(?:M(?:r|me|lle)|Monsieur|Madame|السيد|السيدة)\s+[A-Za-zÀ-ÿء-ي][A-Za-zÀ-ÿء-ي'\-\s]{1,35}",
+        re.IGNORECASE,
+    )
+    for match in title_pattern.finditer(text):
+        detections.append({
+            "entity_type": "PERSONNE",
+            "category": "identite",
+            "confidence": 0.93,
+            "method": "ner_heuristique",
+            "start": match.start(),
+            "end": match.end(),
+            "value": match.group(0),
+            "page": None,
+        })
+
+    detections.sort(key=lambda item: item["start"])
+    return detections
+
+
+def classify(text: str, detections):
+    lowered = text.lower()
+    secret_types = {"API_KEY", "CLE_PRIVEE"}
+    sensitive_terms = (
+        "sante", "biometrie", "genetique", "religion", "origine",
+        "opinion politique", "syndicat", "judgment", "sanction",
+        "secret", "confidentiel",
+    )
+    if any(item["entity_type"] in secret_types for item in detections):
+        return "C3"
+    if any(term in lowered for term in sensitive_terms):
+        return "C2"
+    if detections:
+        return "C1"
+    return "C0"
+
+
+@app.post("/api/documents")
+async def upload_document(
+    file: UploadFile = File(...),
+    actor: str = Form("utilisateur-local"),
+):
+    content = await file.read(MAX_UPLOAD_SIZE + 1)
+    if len(content) > MAX_UPLOAD_SIZE:
+        raise HTTPException(status_code=413, detail="Fichier supérieur à 50 Mo")
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=422, detail="Extension non autorisée")
+
+    if suffix in {".docm", ".xlsm", ".pptm"}:
+        audit(actor, "upload", "document", file.filename or "", "blocked")
+        raise HTTPException(status_code=422, detail="Macros interdites")
+
+    sha256 = hashlib.sha256(content).hexdigest()
+    document_id: Optional[int] = None
+    status = "echec"
+    classification = "C0"
+    extracted = ""
+    masked = ""
+
+    try:
+        extracted = extract_text(file.filename or "", content)
+        findings = detect_entities(extracted)
+        classification = classify(extracted, findings)
+
+        fer = encryption()
+        encrypted_original = fer.encrypt(content)
+        safe_name = f"{sha256}{suffix}"
+        storage_path = STORAGE / safe_name
+        storage_path.write_bytes(encrypted_original)
+        storage_path.chmod(0o600)
+
+        replacements = {}
+        counters = {}
+        masked = extracted
+        mapping_records = []
+
+        for item in sorted(findings, key=lambda value: value["start"]):
+            entity_type = item["entity_type"]
+            original = item["value"]
+            identity_key = (entity_type, original.casefold())
+            if identity_key not in replacements:
+                counters[entity_type] = counters.get(entity_type, 0) + 1
+                replacements[identity_key] = f"[{entity_type}_{counters[entity_type]}]"
+            token = replacements[identity_key]
+            mapping_records.append((item, original, token))
+
+        for item, original, token in sorted(mapping_records, key=lambda row: row[0]["start"], reverse=True):
+            masked = masked[:item["start"]] + token + masked[item["end"]:]
+
+        mime_type = file.content_type or mimetypes.guess_type(file.filename or "")[0]
+        with db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """INSERT INTO documents
+                       (tenant_id, name, mime_type, size_bytes, classification, status,
+                        original_hash, masked_text)
+                       VALUES (1, %s, %s, %s, %s, %s, %s, %s)""",
+                    (
+                        file.filename,
+                        mime_type,
+                        len(content),
+                        classification,
+                        "a_verifier" if classification in {"C2", "C3"} else "valide",
+                        sha256,
+                        masked,
+                    ),
+                )
+                document_id = cursor.lastrowid
+
+                for item, original, token in mapping_records:
+                    preview = (
+                        original[:2] + "*" * max(len(original) - 4, 0) + original[-2:]
+                        if len(original) >= 4
+                        else "***"
+                    )
+                    cursor.execute(
+                        """INSERT INTO detections
+                           (tenant_id, document_id, entity_type, category, confidence,
+                            method, position_start, position_end, action, masked_preview)
+                           VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                        (
+                            document_id,
+                            item["entity_type"],
+                            item["category"],
+                            item["confidence"],
+                            item["method"],
+                            item["start"],
+                            item["end"],
+                            "masquer",
+                            preview,
+                        ),
+                    )
+                    cipher = fer.encrypt(original.encode("utf-8"))
+                    cursor.execute(
+                        """INSERT IGNORE INTO mapping_entries
+                           (tenant_id, document_id, token, entity_type, encrypted_value, key_id)
+                           VALUES (1, %s, %s, %s, %s, %s)""",
+                        (document_id, token, item["entity_type"], cipher, "local-master"),
+                    )
+
+        status = "a_verifier" if classification in {"C2", "C3"} else "valide"
+        audit(actor, "upload_analyse", "document", str(document_id), status)
+        return {
+            "document_id": document_id,
+            "status": status,
+            "classification": classification,
+            "detections": len(findings),
+        }
+    except HTTPException:
+        with db_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    """INSERT INTO documents
+                       (tenant_id, name, mime_type, size_bytes, classification, status, original_hash)
+                       VALUES (1, %s, %s, %s, %s, %s, %s)""",
+                    (file.filename, file.content_type, len(content), "C0", "non_analyse", sha256),
+                )
+                document_id = cursor.lastrowid
+        audit(actor, "upload_analyse", "document", str(document_id), "non_analyse")
+        raise
+    except Exception as exc:
+        audit(actor, "upload_analyse", "document", str(document_id or ""), "echec")
+        raise HTTPException(status_code=500, detail="Analyse bloquée") from exc
+
+
+@app.post("/api/documents/{document_id}/review")
+def review_document(document_id: int, decision: str = Form(...), actor: str = Form("utilisateur-local")):
+    if decision not in {"valide", "bloque"}:
+        raise HTTPException(status_code=422, detail="Décision invalide")
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT classification FROM documents WHERE id = %s",
+                (document_id,),
+            )
+            document = cursor.fetchone()
+            if not document:
+                raise HTTPException(status_code=404, detail="Document introuvable")
+            if document["classification"] in {"C2", "C3"} and decision == "valide":
+                pass
+            status = "valide" if decision == "valide" else "bloque"
+            cursor.execute(
+                """UPDATE documents
+                   SET status = %s, validated_at = CASE WHEN %s = 'valide' THEN NOW() ELSE NULL END
+                   WHERE id = %s""",
+                (status, decision, document_id),
+            )
+            cursor.execute(
+                """INSERT INTO document_reviews
+                   (tenant_id, document_id, actor, decision)
+                   VALUES (1, %s, %s, %s)""",
+                (document_id, actor, decision),
+            )
+    audit(actor, "review_document", "document", str(document_id), decision)
+    return {"document_id": document_id, "status": status}
+
+
+@app.post("/api/documents/{document_id}/llm")
+async def ask_llm(document_id: int, question: str = Form(...), actor: str = Form("utilisateur-local")):
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT status, classification, masked_text
+                   FROM documents WHERE id = %s""",
+                (document_id,),
+            )
+            document = cursor.fetchone()
+    if not document:
+        raise HTTPException(status_code=404, detail="Document introuvable")
+
+    try:
+        llm = await call_nvidia(
+            masked_text=document["masked_text"] or "",
+            question=question,
+            validated=document["status"] == "valide",
+            classification=document["classification"] or "C0",
+        )
+    except LLMBlockedError as exc:
+        audit(actor, "llm_request", "document", str(document_id), "blocked")
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    audit(actor, "llm_request", "document", str(document_id), "allowed")
+    return {
+        "provider": llm.provider,
+        "model": llm.model,
+        "answer": llm.text,
+    }
+
+
+@app.get("/api/audit")
+def audit_log():
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """SELECT id, actor, action, target_type, target_id, result, created_at
+                   FROM audit_events
+                   ORDER BY created_at DESC LIMIT 100"""
+            )
+            return {"events": cursor.fetchall()}
+
+
+@app.get("/api/risks")
+def risks():
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, title, status, probability, impact FROM risks ORDER BY id DESC"
+            )
+            return {"risks": cursor.fetchall()}
+
+
+@app.get("/api/controls")
+def controls():
+    with db_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, title, status FROM controls ORDER BY id DESC"
+            )
+            return {"controls": cursor.fetchall()}

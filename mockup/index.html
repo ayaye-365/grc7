@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GRC7 — Pilotage GRC</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">G7</span>
+      <strong>GRC7</strong>
+      <span class="phase">PHASES 1 À 8</span>
+    </div>
+    <button class="search" type="button" aria-label="Recherche"><span>Rechercher</span><kbd>Ctrl K</kbd></button>
+    <div class="avatar" title="Utilisateur maquette">AM</div>
+  </header>
+
+  <nav class="tabs" aria-label="Navigation principale">
+    <button class="tab active" data-view="accueil">Accueil</button>
+    <button class="tab" data-view="upload">Upload</button>
+    <button class="tab" data-view="documents">Documents</button>
+    <button class="tab" data-view="risques">Risques</button>
+    <button class="tab" data-view="conformite">Conformité</button>
+    <button class="tab" data-view="assistant">Assistant IA</button>
+    <button class="tab" data-view="audit">Audit</button>
+    <button class="tab" data-view="administration">Administration</button>
+  </nav>
+
+  <main>
+    <section class="hero">
+      <div>
+        <p class="eyebrow">// PILOTAGE GRC</p>
+        <h1>Gouvernance, risques<br>et conformité</h1>
+        <p class="subtitle">Pilotage opérationnel — aucune donnée non vérifiée</p>
+      </div>
+      <div class="terminal" aria-label="Pipeline de traitement illustratif">
+        <div class="terminal-head"><span>●</span><span>●</span><span>●</span><strong>PIPELINE</strong></div>
+        <div class="pipeline">
+          <span>01 EXTRACTION <b>inconnu</b></span>
+          <span>02 DÉTECTION <b>inconnu</b></span>
+          <span>03 MASQUAGE <b>inconnu</b></span>
+          <span>04 CONTRÔLE <b>inconnu</b></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="content" id="view-root">
+      <div class="metrics">
+        <article><span>DOCUMENTS</span><strong id="document-count">0</strong><small id="document-detail">aucun document enregistré</small></article>
+        <article><span>BLOQUÉS</span><strong id="blocked-count">0</strong><small>aucun envoi LLM</small></article>
+        <article><span>RISQUES OUVERTS</span><strong id="risk-count">0</strong><small>aucun risque enregistré</small></article>
+        <article><span>CONTRÔLES</span><strong id="control-count">0%</strong><small>aucun contrôle enregistré</small></article>
+      </div>
+
+      <div class="grid">
+        <article class="panel document-panel">
+          <div class="panel-heading"><h2>Documents récents</h2><button type="button">Voir tout</button></div>
+          <div class="empty-state" role="status">
+            <strong>Aucun document</strong>
+            <span>Les données apparaîtront après ingestion et validation.</span>
+          </div>
+        </article>
+
+        <article class="panel security-panel">
+          <div class="panel-heading"><h2>Contrôles fondateurs</h2></div>
+          <ul>
+            <li><span>Service LLM autorisé</span><b class="unknown">NON CONFIGURÉ</b></li>
+            <li><span>Mapping hors passerelle</span><b class="unknown">NON VÉRIFIÉ</b></li>
+            <li><span>Validation humaine C2/C3</span><b class="unknown">NON CONFIGURÉ</b></li>
+            <li><span>Egress externe</span><b class="unknown">NON VÉRIFIÉ</b></li>
+          </ul>
+        </article>
+      </div>
+    </section>
+  </main>
+  <script src="/mockup/dashboard.js"></script>
+</body>
+</html>

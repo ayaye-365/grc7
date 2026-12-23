@@ -41,7 +41,6 @@ body {
   font: 700 13px monospace;
   border-radius: 4px;
 }
-.phase { color: var(--gray); font: 700 10px monospace; margin-left: 8px; }
 
 .search {
   width: 280px;
@@ -213,7 +212,7 @@ th { color: var(--gray); font: 700 11px monospace; }
 
 @media (max-width: 600px) {
   .topbar { padding: 0 16px; }
-  .phase, .search { display: none; }
+  .search { display: none; }
   .tabs { overflow-x: auto; padding: 0 16px; }
   .hero { padding: 24px 16px; }
   .hero h1 { font-size: 30px; }

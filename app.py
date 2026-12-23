@@ -5,10 +5,14 @@ import mimetypes
 import os
 import re
 import shutil
+import threading
+import unicodedata
+import uuid
 import zipfile
 from datetime import datetime
 from email import policy
 from email.parser import BytesParser
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -22,6 +26,7 @@ from openpyxl import load_workbook
 from pptx import Presentation
 from pypdf import PdfReader
 from docx import Document as DocxDocument
+from ner_data import APP_ENTITY_TYPES, canonical_entity_type, labeled_document
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=False)
@@ -32,6 +37,8 @@ from llm_gateway import LLMBlockedError, call_nvidia
 MOCKUP = ROOT / "mockup"
 STORAGE = ROOT / "storage" / "documents"
 KEY_DIR = ROOT / "storage" / "keys"
+NER_CORRECTIONS_PATH = ROOT / "data" / "ner" / "corrections.jsonl"
+NER_CORRECTIONS_LOCK = threading.Lock()
 MAX_UPLOAD_SIZE = 50 * 1024 * 1024
 ALLOWED_EXTENSIONS = {
     ".pdf", ".docx", ".xlsx", ".pptx", ".txt", ".csv",
@@ -114,7 +121,7 @@ def ensure_tenant():
             )
 
 
-ensure_tenant()
+app.router.add_event_handler("startup", ensure_tenant)
 
 
 @app.get("/", include_in_schema=False)
@@ -159,7 +166,19 @@ def dashboard():
 
 @app.get("/api/config/status")
 def config_status():
+    configured_model_dir = os.getenv("GRC7_NER_MODEL_DIR")
+    default_smoke_model = ROOT / "storage" / "ner-smoke-model"
+    ner_model_available = bool(
+        configured_model_dir
+        or default_smoke_model.is_dir()
+    )
     return {
+        "ner": {
+            "model_configured": ner_model_available,
+            "corrections_enabled": os.getenv(
+                "GRC7_NER_CORRECTIONS_ENABLED", "false"
+            ).lower() == "true",
+        },
         "nvidia": {
             "api_key_configured": bool(os.getenv("NVIDIA_API_KEY")),
             "model_configured": bool(os.getenv("NVIDIA_MODEL")),
@@ -310,64 +329,223 @@ def extract_text(filename: str, content: bytes) -> str:
 
 
 PATTERNS = [
-    ("EMAIL", "identite_contact", r"(?<![\w])[\w.+-]+@[\w-]+\.[\w.-]+", "regex", 0.99),
-    ("TELEPHONE_MAROC", "identite_contact", r"(?<!\d)(?:\+212[\s.-]*[5-7](?:[\s.-]*\d){8}|0[5-7](?:[\s.-]*\d){8})(?!\d)", "regex", 0.98),
-    ("RIB_MAROC", "finance", r"(?<!\d)\d{24}(?!\d)", "regex", 0.99),
-    ("IBAN", "finance", r"(?<![A-Z0-Z])(?:MA)[0-9]{2}[A-Z0-9]{23,30}(?![A-Z0-9])", "regex", 0.99),
-    ("CARTE_BANCAIRE", "finance", r"(?<!\d)(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|3[47]\d{13})(?!\d)", "regex", 0.99),
-    ("ADRESSE_IP", "technique", r"(?<!\d)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\d)", "regex", 0.98),
-    ("ICE", "entreprise", r"(?<!\d)\d{15}(?!\d)", "regex", 0.97),
-    ("API_KEY", "secret", r"(?i)(?:api[_ -]?key|token|bearer)\s*[:=]\s*[A-Za-z0-9_\-.]{12,}", "regex", 0.99),
-    ("CLE_PRIVEE", "secret", r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "regex", 1.0),
+    ("EMAIL", "identite_contact", r"(?<![\w])[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "regex", 0.99, None),
+    ("TELEPHONE_MAROC", "identite_contact", r"(?<!\d)(?:\+212[\s.-]*[5-7](?:[\s.-]*\d){8}|0[5-7](?:[\s.-]*\d){8})(?!\d)", "regex", 0.98, None),
+    ("RIB_MAROC", "finance", r"(?<!\d)\d{24}(?!\d)", "regex", 0.99, None),
+    ("IBAN", "finance", r"(?<![A-Z0-9])MA\d{2}[A-Z0-9]{23,30}(?![A-Z0-9])", "regex", 0.99, None),
+    ("CARTE_BANCAIRE", "finance", r"(?<!\d)(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|3[47]\d{13})(?!\d)", "regex", 0.99, None),
+    ("ADRESSE_IP", "technique", r"(?<!\d)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?!\d)", "regex", 0.98, None),
+    ("ICE", "entreprise", r"(?<!\d)\d{15}(?!\d)", "regex", 0.97, None),
+    ("API_KEY", "secret", r"(?:api[_ -]?key|token|bearer)\s*[:=]\s*[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]+)*", "regex", 0.99, None),
+    ("CLE_PRIVEE", "secret", r"-----BEGIN [A-Z ]*PRIVATE KEY-----", "regex", 1.0, None),
+    ("CIN_MAROC", "identite", r"\bCIN\s*[:#-]?\s*(?P<value>[A-Z]{1,2}\d{5,8})", "regex", 0.99, "value"),
+    ("PASSEPORT", "identite", r"\b(?:passeport|passport)\s*[:#-]?\s*(?P<value>[A-Z0-9]{6,9})", "regex", 0.97, "value"),
+    ("DATE_NAISSANCE", "identite", r"\b(?:date de naissance|né(?:e)? le|birth date)\s*[:#-]?\s*(?P<value>\d{1,2}[./-]\d{1,2}[./-]\d{4})", "regex", 0.97, "value"),
+    ("ADRESSE_POSTALE", "identite", r"\b(?:adresse|address)\s*[:#-]\s*(?P<value>[^\r\n]{5,120})", "regex", 0.94, "value"),
+    ("PLAQUE_MAROC", "identite_technique", r"\b(?:plaque(?: d'immatriculation)?|immatriculation|registration plate)\s*[:#-]\s*(?P<value>\d{1,5}\s*[-– ]\s*[A-Z\u0621-\u064A]\s*[-– ]\s*\d{1,2})", "regex", 0.96, "value"),
+    ("SALAIRE", "finance", r"\b(?:salaire|salary)\s*[:#-]\s*(?P<value>(?:\d{1,3}(?:[ \u00a0.,]\d{3})+|\d+)(?:[.,]\d{2})?\s*(?:MAD|DHS?|EUR|USD|€|\$))", "regex", 0.95, "value"),
 ]
+
+
+@lru_cache(maxsize=1)
+def _load_ner():
+    import spacy
+
+    model_name = os.getenv("GRC7_SPACY_MODEL", "xx_ent_wiki_sm")
+    try:
+        return spacy.load(model_name)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Modèle NER local absent: {model_name}"
+        ) from exc
+
+
+@lru_cache(maxsize=1)
+def _load_trained_ner():
+    model_dir = os.getenv("GRC7_NER_MODEL_DIR")
+    if not model_dir:
+        smoke_model = ROOT / "storage" / "ner-smoke-model"
+        if smoke_model.is_dir():
+            model_dir = str(smoke_model)
+    if not model_dir:
+        return None
+
+    from transformers import AutoModelForTokenClassification, AutoTokenizer, pipeline
+
+    model_path = Path(model_dir)
+    if not model_path.is_absolute():
+        model_path = ROOT / model_path
+    if not model_path.is_dir():
+        raise RuntimeError(f"Modèle NER local introuvable: {model_path}")
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_path,
+        use_fast=True,
+        local_files_only=True,
+    )
+    model = AutoModelForTokenClassification.from_pretrained(
+        model_path,
+        local_files_only=True,
+    )
+    return pipeline(
+        "token-classification",
+        model=model,
+        tokenizer=tokenizer,
+        aggregation_strategy="simple",
+        device=-1,
+    )
 
 
 def detect_entities(text: str):
     detections = []
-    for entity_type, category, pattern, method, confidence in PATTERNS:
-        for match in re.finditer(pattern, text, re.IGNORECASE if entity_type == "API_KEY" else 0):
+    for entity_type, category, pattern, method, confidence, group_name in PATTERNS:
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            start, end = match.span(group_name) if group_name else match.span()
             detections.append({
                 "entity_type": entity_type,
                 "category": category,
                 "confidence": confidence,
                 "method": method,
-                "start": match.start(),
-                "end": match.end(),
-                "value": match.group(0),
+                "start": start,
+                "end": end,
+                "value": text[start:end],
                 "page": None,
             })
 
     title_pattern = re.compile(
-        r"\b(?:M(?:r|me|lle)|Monsieur|Madame|السيد|السيدة)\s+[A-Za-zÀ-ÿء-ي][A-Za-zÀ-ÿء-ي'\-\s]{1,35}",
+        r"(?:\b(?:M(?:r|me|lle)\.?|Monsieur|Madame)\s+|(?:السيد|السيدة)\s+)"
+        r"(?P<person>[\wÀ-ÿء-ي'’-]+(?:\s+[\wÀ-ÿء-ي'’-]+){0,2})",
         re.IGNORECASE,
     )
     for match in title_pattern.finditer(text):
+        start, end = match.span("person")
         detections.append({
             "entity_type": "PERSONNE",
             "category": "identite",
-            "confidence": 0.93,
-            "method": "ner_heuristique",
-            "start": match.start(),
-            "end": match.end(),
-            "value": match.group(0),
+            "confidence": 0.98,
+            "method": "titre",
+            "start": start,
+            "end": end,
+            "value": text[start:end],
             "page": None,
         })
+
+    doc = _load_ner()(text)
+    for entity in doc.ents:
+        if entity.label_ not in {"PER", "PERSON"}:
+            continue
+        start, end = entity.start_char, entity.end_char
+        if any(start < item["end"] and end > item["start"] for item in detections):
+            continue
+        detections.append({
+            "entity_type": "PERSONNE",
+            "category": "identite",
+            "confidence": 0.90,
+            "method": "spacy_xx_ent_wiki_sm",
+            "start": start,
+            "end": end,
+            "value": entity.text,
+            "page": None,
+        })
+
+    trained_ner = _load_trained_ner()
+    if trained_ner:
+        predictions = trained_ner(text)
+        if predictions and isinstance(predictions[0], list):
+            predictions = predictions[0]
+        for entity in predictions:
+            label = entity.get("entity_group", entity.get("entity", ""))
+            if label.startswith(("B-", "I-")):
+                label = label[2:]
+            entity_type = canonical_entity_type(label)
+            start, end = int(entity["start"]), int(entity["end"])
+            if any(start < item["end"] and end > item["start"] for item in detections):
+                continue
+            detections.append({
+                "entity_type": APP_ENTITY_TYPES.get(entity_type, entity_type),
+                "category": "identite" if entity_type == "PERSONNE" else "ner_local",
+                "confidence": float(entity["score"]),
+                "method": "transformers_ner_local",
+                "start": start,
+                "end": end,
+                "value": text[start:end],
+                "page": None,
+            })
 
     detections.sort(key=lambda item: item["start"])
     return detections
 
 
+def merge_overlapping_detections(text: str, detections):
+    merged = []
+    for detection in sorted(detections, key=lambda item: (item["start"], item["end"])):
+        start, end = detection["start"], detection["end"]
+        if start < 0 or end > len(text) or start >= end:
+            raise ValueError("Plage de détection invalide")
+
+        current = dict(detection)
+        current["source_types"] = set(detection.get("source_types", [detection["entity_type"]]))
+        current["source_categories"] = set(detection.get("source_categories", [detection["category"]]))
+        if merged and start < merged[-1]["end"]:
+            previous = merged[-1]
+            previous["end"] = max(previous["end"], end)
+            previous["value"] = text[previous["start"]:previous["end"]]
+            previous["source_types"].update(current["source_types"])
+            previous["source_categories"].update(current["source_categories"])
+            previous["entity_type"] = (
+                "DONNEE_COMPOSITE"
+                if len(previous["source_types"]) > 1
+                else next(iter(previous["source_types"]))
+            )
+            previous["category"] = "+".join(sorted(previous["source_categories"]))[:64]
+            previous["confidence"] = min(previous["confidence"], current["confidence"])
+            previous["method"] = "fusion_chevauchement"
+        else:
+            merged.append(current)
+
+    return merged
+
+
+def mask_detected_text(text: str, detections):
+    tokens = {}
+    counters = {}
+    mapping_records = []
+    for item in detections:
+        identity = (item["entity_type"], item["value"].casefold())
+        if identity not in tokens:
+            entity_type = item["entity_type"]
+            counters[entity_type] = counters.get(entity_type, 0) + 1
+            tokens[identity] = f"[{entity_type}_{counters[entity_type]}]"
+        mapping_records.append((item, item["value"], tokens[identity]))
+
+    masked = text
+    for item, _, token in sorted(mapping_records, key=lambda row: row[0]["start"], reverse=True):
+        masked = masked[:item["start"]] + token + masked[item["end"]:]
+    return masked, mapping_records
+
+
+def _normalize_search_text(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(character for character in decomposed if not unicodedata.combining(character))
+
+
 def classify(text: str, detections):
-    lowered = text.lower()
     secret_types = {"API_KEY", "CLE_PRIVEE"}
     sensitive_terms = (
-        "sante", "biometrie", "genetique", "religion", "origine",
-        "opinion politique", "syndicat", "judgment", "sanction",
-        "secret", "confidentiel",
+        "santé", "biométrie", "génétique", "religion", "origine",
+        "opinion politique", "appartenance syndicale", "syndicat",
+        "jugement", "litige", "sanction", "secret", "confidentiel",
     )
-    if any(item["entity_type"] in secret_types for item in detections):
+    normalized_text = _normalize_search_text(text)
+    if any(
+        source_type in secret_types
+        for item in detections
+        for source_type in item.get("source_types", [item["entity_type"]])
+    ):
         return "C3"
-    if any(term in lowered for term in sensitive_terms):
+    if any(
+        _normalize_search_text(term) in normalized_text
+        for term in sensitive_terms
+    ):
         return "C2"
     if detections:
         return "C1"
@@ -407,7 +585,10 @@ async def upload_document(
 
     try:
         extracted = extract_text(file.filename or "", content)
-        findings = detect_entities(extracted)
+        findings = merge_overlapping_detections(
+            extracted,
+            detect_entities(extracted),
+        )
         classification = classify(extracted, findings)
 
         fer = encryption()
@@ -417,23 +598,7 @@ async def upload_document(
         storage_path.write_bytes(encrypted_original)
         storage_path.chmod(0o600)
 
-        replacements = {}
-        counters = {}
-        masked = extracted
-        mapping_records = []
-
-        for item in sorted(findings, key=lambda value: value["start"]):
-            entity_type = item["entity_type"]
-            original = item["value"]
-            identity_key = (entity_type, original.casefold())
-            if identity_key not in replacements:
-                counters[entity_type] = counters.get(entity_type, 0) + 1
-                replacements[identity_key] = f"[{entity_type}_{counters[entity_type]}]"
-            token = replacements[identity_key]
-            mapping_records.append((item, original, token))
-
-        for item, original, token in sorted(mapping_records, key=lambda row: row[0]["start"], reverse=True):
-            masked = masked[:item["start"]] + token + masked[item["end"]:]
+        masked, mapping_records = mask_detected_text(extracted, findings)
 
         mime_type = file.content_type or mimetypes.guess_type(file.filename or "")[0]
         with db_connection() as connection:
@@ -544,6 +709,61 @@ def review_document(document_id: int, decision: str = Form(...), actor: str = Fo
             )
     audit(actor, "review_document", "document", str(document_id), decision)
     return {"document_id": document_id, "status": status}
+
+
+@app.post("/api/ner/corrections")
+def record_ner_correction(
+    text: str = Form(...),
+    start: int = Form(...),
+    end: int = Form(...),
+    entity_type: str = Form(...),
+    synthetic_confirmation: bool = Form(False),
+    actor: str = Form("utilisateur-local"),
+):
+    if os.getenv("GRC7_NER_CORRECTIONS_ENABLED", "false").lower() != "true":
+        raise HTTPException(status_code=403, detail="Collecte des corrections NER désactivée")
+    if not synthetic_confirmation:
+        raise HTTPException(
+            status_code=422,
+            detail="Seules les corrections explicitement synthétiques sont acceptées",
+        )
+    if not text.strip() or len(text) > 5000:
+        raise HTTPException(status_code=422, detail="Le texte synthétique doit faire 1 à 5000 caractères")
+    if start < 0 or end > len(text) or start >= end:
+        raise HTTPException(status_code=422, detail="Sélection de correction invalide")
+    if not text[start:end].strip():
+        raise HTTPException(status_code=422, detail="La sélection doit contenir une valeur")
+
+    try:
+        category = canonical_entity_type(entity_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Catégorie NER inconnue") from exc
+
+    template = text[:start] + "{ENTITY}" + text[end:]
+    template_id = "human-correction:" + hashlib.sha256(
+        template.casefold().encode("utf-8")
+    ).hexdigest()
+    record = labeled_document(
+        text,
+        [{"start": start, "end": end, "label": category}],
+        document_id=f"correction-{uuid.uuid4().hex}",
+        template_id=template_id,
+        language="und",
+        source="human_correction",
+    )
+    corrections_path = Path(
+        os.getenv("GRC7_NER_CORRECTIONS_PATH") or NER_CORRECTIONS_PATH
+    )
+    try:
+        with NER_CORRECTIONS_LOCK:
+            corrections_path.parent.mkdir(parents=True, exist_ok=True)
+            with corrections_path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail="Échec d'enregistrement de la correction") from exc
+
+    audit(actor, "ner_correction", "category", category, "synthetic_saved")
+    return {"status": "saved", "entity_type": category}
 
 
 @app.post("/api/documents/{document_id}/llm")

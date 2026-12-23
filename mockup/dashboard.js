@@ -70,7 +70,10 @@ async function renderDocuments() {
 
 async function renderReview(documentId) {
   try {
-    const data = await getJson(`/api/detections/${documentId}`);
+    const [data, config] = await Promise.all([
+      getJson(`/api/detections/${documentId}`),
+      getJson("/api/config/status"),
+    ]);
     const rows = data.detections.map((item) => `
       <tr>
         <td><code>${escapeHtml(item.entity_type)}</code></td>
@@ -91,6 +94,26 @@ async function renderReview(documentId) {
           ${rows ? `<table><thead><tr><th>Type</th><th>Catégorie</th><th>Aperçu masqué</th><th>Confiance</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>`
             : `<div class="empty-state"><strong>Aucune donnée détectée</strong><span>Une analyse humaine reste obligatoire.</span></div>`}
         </div>
+        ${config.ner?.corrections_enabled ? `
+          <section class="panel correction-panel">
+            <div class="panel-heading"><h3>Correction NER (données synthétiques uniquement)</h3></div>
+            <form id="ner-correction-form" class="upload-form">
+              <label for="correction-text">Phrase synthétique</label>
+              <textarea id="correction-text" name="text" maxlength="5000" required></textarea>
+              <label for="correction-category">Catégorie manquée</label>
+              <select id="correction-category" name="entity_type" required>
+                ${["PERSONNE", "CIN", "PASSEPORT", "TELEPHONE", "RIB", "IBAN", "ADRESSE",
+                  "DATE_NAISSANCE", "ICE", "EMAIL", "CARTE_BANCAIRE", "ADRESSE_IP",
+                  "API_KEY", "CLE_PRIVEE", "PLAQUE_MAROC", "SALAIRE"]
+                  .map((category) => `<option value="${category}">${category}</option>`).join("")}
+              </select>
+              <p>Sélectionnez la valeur manquée dans la phrase pour enregistrer ses offsets exacts.</p>
+              <label><input type="checkbox" name="synthetic_confirmation" required>
+                Je confirme que cette phrase est entièrement synthétique.</label>
+              <button class="button-secondary" type="submit">Enregistrer la correction</button>
+            </form>
+            <p id="correction-message" class="status-message" role="status"></p>
+          </section>` : ""}
         <p id="review-message" class="status-message" role="status"></p>
       </article>`;
 
@@ -107,6 +130,28 @@ async function renderReview(documentId) {
           document.getElementById("review-message").textContent = error.message;
         }
       });
+    });
+
+    const correctionForm = root.querySelector("#ner-correction-form");
+    correctionForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const text = correctionForm.elements.namedItem("text");
+      const message = document.getElementById("correction-message");
+      if (text.selectionStart === text.selectionEnd) {
+        message.textContent = "Sélectionnez la valeur à annoter dans la phrase.";
+        return;
+      }
+      const form = new FormData(correctionForm);
+      form.append("start", String(text.selectionStart));
+      form.append("end", String(text.selectionEnd));
+      form.append("actor", "utilisateur-local");
+      try {
+        await getJson("/api/ner/corrections", { method: "POST", body: form });
+        message.textContent = "Correction synthétique enregistrée pour le prochain entraînement.";
+        correctionForm.reset();
+      } catch (error) {
+        message.textContent = error.message;
+      }
     });
   } catch (error) {
     root.innerHTML = `<article class="panel"><div class="error-state">${escapeHtml(error.message)}</div></article>`;
@@ -206,11 +251,34 @@ function renderAdministration() {
       <div class="panel-heading"><h2>Administration</h2></div>
       <div class="admin-grid">
         <div><strong>Stockage</strong><span>Chiffrement local du fichier original</span></div>
-        <div><strong>LLM distant</strong><span>Bloqué sans clé/API/modèle configuré</span></div>
+        <div><strong>LLM distant</strong><span id="nvidia-configuration">Vérification de la configuration…</span></div>
         <div><strong>Base</strong><span>MariaDB grc7</span></div>
         <div><strong>Données sensibles</strong><span>Jamais affichées dans le journal</span></div>
       </div>
     </article>`;
+
+  getJson("/api/config/status")
+    .then((status) => {
+      const nvidia = status.nvidia;
+      let message;
+      if (
+        nvidia.api_key_configured
+        && nvidia.model_configured
+        && nvidia.base_url_configured
+        && !nvidia.enabled
+      ) {
+        message = "Clé, URL et modèle présents; appels désactivés.";
+      } else if (nvidia.ready) {
+        message = "Activation autorisée; connexion fournisseur non vérifiée.";
+      } else {
+        message = "Configuration incomplète; appels bloqués.";
+      }
+      document.getElementById("nvidia-configuration").textContent = message;
+    })
+    .catch(() => {
+      document.getElementById("nvidia-configuration").textContent =
+        "État de configuration indisponible.";
+    });
 }
 
 async function activateTab(view) {

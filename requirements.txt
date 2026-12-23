@@ -11,3 +11,9 @@ Pillow>=11,<13
 httpx>=0.28,<1
 pytest>=8,<10
 python-dotenv>=1.0,<2
+spacy==3.8.21
+xx-ent-wiki-sm @ https://github.com/explosion/spacy-models/releases/download/xx_ent_wiki_sm-3.8.0/xx_ent_wiki_sm-3.8.0-py3-none-any.whl
+Faker>=30,<40
+torch>=2.2,<3
+transformers>=4.44,<5
+seqeval>=1.2.2,<2

@@ -47,6 +47,9 @@ par un humain, puis seule la version masquée part vers le modèle.
 |---|---|
 | `app.py` | API FastAPI : upload, extraction, détection, masquage, classification, validation humaine, appel au LLM, journal d'audit |
 | `llm_gateway.py` | Point de passage unique vers le LLM (API NVIDIA pour ce prototype) ; bloque l'envoi si le document n'est pas validé, si c'est du C3, ou si un secret/canari subsiste dans le texte masqué |
+| `generators.py`, `generate_dataset.py`, `ner_data.py` | Génération des données fictives, annotations BIO à offsets exacts, provenance et splits par gabarit |
+| `train_ner.py` | Fine-tuning local XLM-RoBERTa/CamemBERT et métriques seqeval par catégorie |
+| `docs/ner-categories.md` | Catégories NER, provenance, entraînement local, corpus publics et limites |
 | `migrations/001_initial.sql` | Schéma de base initial |
 | `migrations/002_full_mvp.sql` | Schéma complet (détections, mapping, policies, audit, GRC) |
 | `mockup/` | Maquette HTML/CSS/JS des écrans (tableau de bord, documents, détections) |
@@ -75,6 +78,28 @@ python -m venv venv
 source venv/bin/activate        # sous Windows : venv\Scripts\activate
 pip install -r requirements.txt
 ```
+
+### Dataset et NER local
+
+Générez d'abord 100 documents de validation (français, arabe, anglais) :
+
+```bash
+python generate_dataset.py --count 100 --seed 7 --output data/ner/sample
+```
+
+L'entraînement complet n'est pas lancé automatiquement. Après vérification
+d'un corpus public/licence et préparation des splits, démarrez-le explicitement
+sur la machine locale:
+
+```bash
+python generate_dataset.py --count 5000 --output data/ner/dataset --public-corpus chemin/vers/corpus.conll --public-license "licence" --public-attribution "source"
+python train_ner.py --data data/ner/dataset --base-model xlm-roberta-base
+```
+
+Le modèle affiné peut être activé comme complément des règles avec
+`GRC7_NER_MODEL_DIR=chemin/vers/models/grc7-ner`. Le chargement est local
+uniquement. Voir [les catégories et le pipeline NER](docs/ner-categories.md)
+pour les licences, seuils d'évaluation, commandes et estimation matérielle.
 
 ### Base de données
 
@@ -187,9 +212,11 @@ Ces tests vérifient, sans toucher à la base de données :
 Ce projet est un prototype de développement. Toute donnée utilisée doit être
 synthétique, jamais une vraie donnée sensible.
 
-- La détection des noms de personnes repose sur des expressions régulières
-  simples (titre + nom) ; un vrai modèle NER local et Presidio sont prévus
-  mais pas encore intégrés.
+- Aucun checkpoint NER GRC7 affiné n'est inclus. Le pipeline local de génération,
+  entraînement et chargement est disponible, mais il faut fournir un corpus
+  public dont la licence a été vérifiée et exécuter l'entraînement localement.
+- Le modèle spaCy fourni reste une baseline; ses résultats ne garantissent pas
+  les seuils de rappel visés, en particulier pour l'arabe.
 - L'OCR (lecture du texte dans les images et les scans) n'est pas encore
   branché : les images sont actuellement rejetées.
 - Un seul client (tenant) est géré pour l'instant ; l'isolation

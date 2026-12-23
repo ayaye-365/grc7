@@ -16,6 +16,16 @@ Cette phase livre le cadrage, pas un système de production. Toute donnée utili
 
 Ouvrir `mockup/index.html` directement dans un navigateur moderne. La maquette illustre les écrans et les flux prévus; elle ne traite aucun document réel.
 
+## Configuration locale
+
+L'application charge `.env` au démarrage. Ce fichier est ignoré par Git.
+Après avoir révoqué toute clé NVIDIA publiée et créé une nouvelle clé, renseignez
+`NVIDIA_API_KEY` dans `.env`, positionnez `NVIDIA_API_ENABLED=true`, puis redémarrez l'API.
+Les appels distants sont désactivés par défaut. Le modèle initial est
+`meta/llama-3.1-8b-instruct`; vérifiez qu'il est disponible dans votre compte NVIDIA.
+La route `/api/config/status` indique uniquement si les champs sont configurés,
+sans renvoyer leurs valeurs.
+
 ## Contraintes fondatrices
 
 1. Aucune donnée sensible en clair ne peut atteindre un fournisseur externe.

@@ -12,6 +12,7 @@ from email.parser import BytesParser
 from pathlib import Path
 from typing import Optional
 
+from dotenv import load_dotenv
 import pymysql
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -22,10 +23,12 @@ from pptx import Presentation
 from pypdf import PdfReader
 from docx import Document as DocxDocument
 
+ROOT = Path(__file__).resolve().parent
+load_dotenv(ROOT / ".env", override=False)
+
 from llm_gateway import LLMBlockedError, call_nvidia
 
 
-ROOT = Path(__file__).resolve().parent
 MOCKUP = ROOT / "mockup"
 STORAGE = ROOT / "storage" / "documents"
 KEY_DIR = ROOT / "storage" / "keys"
@@ -90,6 +93,25 @@ def ensure_tenant():
             cursor.execute(
                 "INSERT IGNORE INTO tenants (id, name) VALUES (1, 'Tenant local')"
             )
+            cursor.execute(
+                """UPDATE documents d
+                   SET d.status = CASE
+                       WHEN d.classification = 'C3' THEN 'bloque'
+                       ELSE 'a_verifier'
+                   END,
+                   d.validated_at = NULL
+                   WHERE d.status = 'valide'
+                     AND (
+                       d.classification IN ('C2', 'C3')
+                       OR EXISTS (
+                         SELECT 1 FROM detections x WHERE x.document_id = d.id
+                       )
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM document_reviews r
+                       WHERE r.document_id = d.id AND r.decision = 'valide'
+                     )"""
+            )
 
 
 ensure_tenant()
@@ -132,6 +154,27 @@ def dashboard():
         "risks_open": open_risks,
         "controls_completion_percent": completion,
         "audit_events": audit_count,
+    }
+
+
+@app.get("/api/config/status")
+def config_status():
+    return {
+        "nvidia": {
+            "api_key_configured": bool(os.getenv("NVIDIA_API_KEY")),
+            "model_configured": bool(os.getenv("NVIDIA_MODEL")),
+            "base_url_configured": bool(os.getenv("NVIDIA_BASE_URL")),
+            "enabled": os.getenv("NVIDIA_API_ENABLED", "false").lower() == "true",
+            "ready": bool(
+                os.getenv("NVIDIA_API_KEY")
+                and os.getenv("NVIDIA_MODEL")
+                and os.getenv("NVIDIA_API_ENABLED", "false").lower() == "true"
+            ),
+        },
+        "database": {
+            "host_configured": bool(os.getenv("MYSQL_HOST", "127.0.0.1")),
+            "database_configured": bool(os.getenv("MYSQL_DATABASE", "grc7")),
+        },
     }
 
 
@@ -331,6 +374,14 @@ def classify(text: str, detections):
     return "C0"
 
 
+def initial_document_status(classification: str, detection_count: int) -> str:
+    if classification == "C3":
+        return "bloque"
+    if classification == "C2" or detection_count:
+        return "a_verifier"
+    return "valide"
+
+
 @app.post("/api/documents")
 async def upload_document(
     file: UploadFile = File(...),
@@ -435,7 +486,7 @@ async def upload_document(
                         (document_id, token, item["entity_type"], cipher, "local-master"),
                     )
 
-        status = "a_verifier" if classification in {"C2", "C3"} else "valide"
+        status = initial_document_status(classification, len(findings))
         audit(actor, "upload_analyse", "document", str(document_id), status)
         return {
             "document_id": document_id,
@@ -473,8 +524,11 @@ def review_document(document_id: int, decision: str = Form(...), actor: str = Fo
             document = cursor.fetchone()
             if not document:
                 raise HTTPException(status_code=404, detail="Document introuvable")
-            if document["classification"] in {"C2", "C3"} and decision == "valide":
-                pass
+            if document["classification"] == "C3" and decision == "valide":
+                raise HTTPException(
+                    status_code=403,
+                    detail="Un document C3 ne peut pas être autorisé vers un LLM distant",
+                )
             status = "valide" if decision == "valide" else "bloque"
             cursor.execute(
                 """UPDATE documents
@@ -497,8 +551,13 @@ async def ask_llm(document_id: int, question: str = Form(...), actor: str = Form
     with db_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                """SELECT status, classification, masked_text
-                   FROM documents WHERE id = %s""",
+                """SELECT d.status, d.classification, d.masked_text,
+                          (SELECT COUNT(*) FROM detections x
+                           WHERE x.document_id = d.id) AS detection_count,
+                          (SELECT r.decision FROM document_reviews r
+                           WHERE r.document_id = d.id
+                           ORDER BY r.created_at DESC, r.id DESC LIMIT 1) AS latest_review
+                   FROM documents d WHERE d.id = %s""",
                 (document_id,),
             )
             document = cursor.fetchone()
@@ -509,8 +568,15 @@ async def ask_llm(document_id: int, question: str = Form(...), actor: str = Form
         llm = await call_nvidia(
             masked_text=document["masked_text"] or "",
             question=question,
-            validated=document["status"] == "valide",
+            validated=(
+                document["status"] == "valide"
+                and (
+                    int(document["detection_count"]) == 0
+                    or document["latest_review"] == "valide"
+                )
+            ),
             classification=document["classification"] or "C0",
+            detector=detect_entities,
         )
     except LLMBlockedError as exc:
         audit(actor, "llm_request", "document", str(document_id), "blocked")

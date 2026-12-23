@@ -10,6 +10,9 @@
 - Détection regex des e-mails, téléphones marocains, IBAN/RIB, cartes, adresses IP, ICE, clés API et clés privées.
 - Heuristique minimale pour noms introduits par une civilité.
 - Blocage du LLM NVIDIA sans clé, modèle ou validation du document.
+- Tout document avec détection attend une revue; les documents C3 sont bloqués.
+- Re-détection du texte masqué et de la question juste avant la passerelle.
+- Appels NVIDIA désactivés par défaut; activation explicite nécessaire après rotation des clés.
 - Interface responsive avec écrans accueil, upload, documents, risques, conformité, assistant, audit et administration.
 - Valeurs du tableau de bord lues directement depuis MariaDB.
 - Tests automatisés pour détection, secrets C3 et blocage du fournisseur.

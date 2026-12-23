@@ -1,0 +1,8 @@
+JEU DE TEST GRC7 — DONNEES ENTIEREMENT FICTIVES
+
+Contact de test : test.demo@example.invalid
+Telephone de test : +212 6 12 34 56 78
+RIB de test : 123456789012345678901234
+
+Ces valeurs sont inventees pour tester la detection locale.
+Ne pas utiliser ce document comme preuve ni comme information reelle.

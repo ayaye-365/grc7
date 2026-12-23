@@ -1,6 +1,6 @@
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import httpx
 
@@ -16,16 +16,13 @@ class LLMBlockedError(RuntimeError):
     pass
 
 
-def _masked_payload(text: str) -> bool:
-    return bool(text) and "[" in text and "]" in text
-
-
 async def call_nvidia(
     *,
     masked_text: str,
     question: str,
     validated: bool,
     classification: str,
+    detector: Callable[[str], list],
 ) -> Optional[LLMResponse]:
     api_key = os.getenv("NVIDIA_API_KEY", "")
     base_url = os.getenv(
@@ -38,8 +35,14 @@ async def call_nvidia(
         raise LLMBlockedError("Document non validé")
     if classification == "C3":
         raise LLMBlockedError("C3: envoi vers fournisseur distant interdit")
-    if not _masked_payload(masked_text):
-        raise LLMBlockedError("Texte masqué incomplet")
+    if os.getenv("NVIDIA_API_ENABLED", "false").lower() != "true":
+        raise LLMBlockedError("Fournisseur NVIDIA désactivé")
+    if not masked_text.strip():
+        raise LLMBlockedError("Texte masqué vide")
+    if detector(masked_text):
+        raise LLMBlockedError("Donnée sensible résiduelle dans le texte masqué")
+    if detector(question):
+        raise LLMBlockedError("Donnée sensible détectée dans la question")
     if not api_key or not model:
         raise LLMBlockedError("NVIDIA_API_KEY ou NVIDIA_MODEL non configuré")
 
